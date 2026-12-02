@@ -8,6 +8,16 @@ import os
 import math
 from datetime import datetime, timedelta, timezone
 
+# Library PDF (ReportLab untuk cetak LaserJet A4 2-Up)
+try:
+    from reportlab.pdfgen import canvas as rl_canvas
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.lib.utils import simpleSplit
+    REPORTLAB_SUPPORT = True
+except ImportError:
+    REPORTLAB_SUPPORT = False
+
 # --- PENGATURAN HALAMAN ---
 st.set_page_config(page_title="Aplikasi Cetak TUL VI-01", layout="wide")
 
@@ -58,6 +68,10 @@ def buat_profil_standar(nama_ulp="ULP BARU", is_tulung=False):
         "nama_manager": "MARTONO AJI PRABOWO" if is_tulung else "NAMA MANAGER ULP",
         "geser_mgr_x": 0.0,
         "geser_mgr_y": 0,
+        "pdf_font": "Helvetica (Rapi / LaserJet)",
+        "pdf_garis_potong": True,
+        "pdf_margin_kiri": 0.0,
+        "pdf_margin_atas": 0.0,
         "batas_daya_pln": 33000,
         "posisi_kddk_awal": 4,
         "posisi_kddk_akhir": 6,
@@ -519,10 +533,289 @@ def buat_blangko_kosong(init_code, up3, ulp, jml_lembar=50, page_lines=44):
     return single_page * jml_lembar
 
 
+# --- FUNGSI GENERATOR PDF LASERJET (A4: 1 LEMBAR = 2 BAGIAN ATAS & BAWAH) ---
+def gambar_satu_tul_pdf(
+    c, y_top_mm, row, col_map, up3, ulp, kota, tgl, jab, manager,
+    mode_pdf="lengkap",
+    cetak_kota=True, cetak_tgl=True, cetak_jab=True, cetak_mgr=True,
+    cfg=None
+):
+    cfg = cfg or {}
+    pakai_courier = str(cfg.get("pdf_font", "")).startswith("Courier")
+    font_reg = "Courier" if pakai_courier else "Helvetica"
+    font_bold = "Courier-Bold" if pakai_courier else "Helvetica-Bold"
+
+    cetak_template = mode_pdf in ("lengkap", "kosong")
+    cetak_isi = mode_pdf in ("lengkap", "isi_saja")
+
+    mx = float(cfg.get("pdf_margin_kiri", 0.0))
+    my = float(cfg.get("pdf_margin_atas", 0.0))
+
+    if mode_pdf == "isi_saja":
+        mx += float(cfg.get("geser_kanan", 0.0)) * 1.693
+        my += float(cfg.get("geser_bawah", 0.0)) * 3.175
+
+    def px(x_mm):
+        return (x_mm + mx) * mm
+
+    def py(dy_mm):
+        return (y_top_mm - (dy_mm + my)) * mm
+
+    # Ambil nilai data bila bukan blangko kosong
+    if cetak_isi and row is not None:
+        no_tul = ambil_nilai(row, col_map, "Nomor TUL")
+        nama = ambil_nilai(row, col_map, "Nama")[:45]
+        idpel = ambil_nilai(row, col_map, "IDPEL")
+        kddk = ambil_nilai(row, col_map, "KDDK")
+        alamat = ambil_nilai(row, col_map, "Alamat")[:65]
+        no_meter = ambil_nilai(row, col_map, "Nomor Meter")
+        gardu = ambil_nilai(row, col_map, "Gardu/Tiang")[:35]
+        loket = ambil_nilai(row, col_map, "Loket")[:20]
+        tarif = ambil_nilai(row, col_map, "Tarif/Daya")[:30]
+        kelompok = ambil_nilai(row, col_map, "Kelompok", "0")
+        bln_rek = ambil_nilai(row, col_map, "Bulan Rekening")
+        bln_lambat = ambil_nilai(row, col_map, "Bulan Keterlambatan")
+
+        rp_rek = format_rupiah(ambil_nilai(row, col_map, "Jumlah Rekening", "0"))
+        rp_denda = format_rupiah(ambil_nilai(row, col_map, "Jumlah Denda", "0"))
+        rp_total = format_rupiah(ambil_nilai(row, col_map, "Jumlah Tunggakan", "0"))
+    else:
+        no_tul = nama = idpel = kddk = alamat = no_meter = gardu = loket = tarif = kelompok = bln_rek = bln_lambat = ""
+        rp_rek = rp_denda = rp_total = ""
+
+    # Offset kolom khusus (hanya diterapkan untuk mode Isi Blangko Saja)
+    off_koked = float(cfg.get("geser_koked", 0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
+    off_rptag = float(cfg.get("geser_rptag", 0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
+    off_bk    = float(cfg.get("geser_bk", 0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
+    off_total = float(cfg.get("geser_total", 0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
+
+    # --- 1. KOP & NO TUL ---
+    if cetak_template:
+        c.setFont(font_bold, 8.5)
+        c.drawString(px(10), py(8.0), "PT. PLN (PERSERO) UID JAWA TENGAH DAN DIY")
+        c.setFont(font_reg, 8.5)
+        c.drawString(px(10), py(11.5), str(up3))
+        c.drawString(px(10), py(15.0), str(ulp))
+        c.drawString(px(130), py(11.5), "NO. TUL :")
+    if cetak_isi:
+        c.setFont(font_bold, 8.5)
+        c.drawString(px(147), py(11.5), no_tul)
+
+    # --- 2. JUDUL SURAT ---
+    if cetak_template:
+        c.setFont(font_bold, 9.0 if pakai_courier else 9.5)
+        c.drawCentredString(px(105), py(21.0), "PEMBERITAHUAN PELAKSANAAN PEMUTUSAN SEMENTARA SAMBUNGAN TENAGA LISTRIK")
+        c.setLineWidth(0.7)
+        c.line(px(26), py(22.3), px(184), py(22.3))
+        c.setLineWidth(0.4)
+        c.line(px(26), py(23.1), px(184), py(23.1))
+
+    # --- 3. DATA PELANGGAN ---
+    c.setFont(font_reg, 8.0)
+    if cetak_template:
+        c.drawString(px(10), py(27.5), "Kepada Yth.")
+        c.drawString(px(10), py(31.2), "Nama")
+        c.drawString(px(40), py(31.2), ":")
+        c.drawString(px(10), py(34.9), "ID. Pelanggan")
+        c.drawString(px(40), py(34.9), ":")
+        c.drawString(px(123), py(34.9), "Kode Kedudukan")
+        c.drawString(px(149), py(34.9), ":")
+        c.drawString(px(10), py(38.6), "Alamat")
+        c.drawString(px(40), py(38.6), ":")
+        c.drawString(px(10), py(42.3), "Nomor Meter")
+        c.drawString(px(40), py(42.3), ":")
+        c.drawString(px(10), py(46.0), "Nama Gardu/Tiang")
+        c.drawString(px(40), py(46.0), ":")
+        c.drawString(px(123), py(46.0), "Loket")
+        c.drawString(px(149), py(46.0), ":")
+        c.drawString(px(10), py(49.7), "Tarip / Daya")
+        c.drawString(px(40), py(49.7), ":")
+        c.drawString(px(123), py(49.7), "Kelompok")
+        c.drawString(px(149), py(49.7), ":")
+
+    if cetak_isi:
+        c.setFont(font_bold, 8.0)
+        c.drawString(px(43), py(31.2), nama)
+        c.drawString(px(43), py(34.9), idpel)
+        c.setFont(font_reg, 8.0)
+        c.drawString(px(152 + off_koked), py(34.9), kddk)
+        c.drawString(px(43), py(38.6), alamat)
+        c.drawString(px(43), py(42.3), no_meter)
+        c.drawString(px(43), py(46.0), gardu)
+        c.drawString(px(152), py(46.0), loket)
+        c.drawString(px(43), py(49.7), tarif)
+        c.drawString(px(152), py(49.7), kelompok)
+
+    # --- 4. RINCIAN TAGIHAN ---
+    if cetak_template:
+        c.setFont(font_reg, 8.0)
+        c.drawString(px(10), py(55.0), "Rekening :")
+        c.drawString(px(152), py(55.0), "Rp. :")
+        c.drawString(px(10), py(58.8), "Jumlah Biaya Keterlambatan s.d bulan :")
+        c.drawString(px(152), py(58.8), "Rp. :")
+        c.setLineWidth(0.5)
+        c.line(px(162), py(60.4), px(198), py(60.4))
+        c.drawString(px(10), py(64.2), "Jumlah Tunggakan (belum termasuk biaya Administrasi)")
+        c.drawString(px(152), py(64.2), "Rp. :")
+
+    if cetak_isi:
+        c.setFont(font_reg, 8.0)
+        c.drawString(px(29), py(55.0), bln_rek)
+        c.drawRightString(px(198 + off_rptag), py(55.0), rp_rek)
+        c.drawString(px(76), py(58.8), bln_lambat)
+        c.drawRightString(px(198 + off_bk), py(58.8), rp_denda)
+        c.setFont(font_bold, 8.5)
+        c.drawRightString(px(198 + off_total), py(64.2), rp_total)
+
+    # --- 5. PARAGRAF PEMBERITAHUAN ---
+    if cetak_template:
+        c.setFont(font_reg, 7.5)
+        p1 = (
+            "     Dengan ini diberitahukan dengan hormat bahwa pada hari ini aliran listrik di rumah/alamat seperti tersebut diatas "
+            "terpaksa diputus untuk sementara karena rekening listrik belum dilunasi pada waktu yang telah ditetapkan. "
+            "Penyambungan kembali akan dilakukan pada setiap hari jam kerja apabila rekening serta biaya keterlambatan dilunasi "
+            "di tempat penerimaan pembayaran rekening listrik, kantor pos, atau bank yang ditunjuk oleh PLN."
+        )
+        p2 = (
+            "     Apabila dalam jangka waktu 60 hari terhitung sejak dilakukan pemutusan sementara tunggakan belum dilunasi, "
+            "maka instalasi milik PLN akan dibongkar, dan penyambungan kembali dapat dilaksanakan setelah Saudara menyelesaikan "
+            "Biaya Penyambungan yang diperlakukan sebagai sambungan baru serta tetap diwajibkan membayar tagihan listrik "
+            "yang belum dilunasi beserta dendanya."
+        )
+        curr_y = 69.5
+        for line in simpleSplit(p1, font_reg, 7.5, 190 * mm):
+            c.drawString(px(10), py(curr_y), line)
+            curr_y += 3.1
+        curr_y += 1.2
+        for line in simpleSplit(p2, font_reg, 7.5, 190 * mm):
+            c.drawString(px(10), py(curr_y), line)
+            curr_y += 3.1
+
+        c.setFont(font_bold, 7.6)
+        c.drawString(px(10), py(max(curr_y + 2.0, 98.5)), "UNTUK MENGHINDARI RESIKO, MOHON TIDAK TITIP PEMBAYARAN REKENING KEPADA PETUGAS")
+
+    # --- 6. KOTAK PERHATIAN & TANDA TANGAN ---
+    if cetak_template:
+        c.setLineWidth(0.6)
+        c.rect(px(10), py(126.5), 102 * mm, 14.5 * mm)
+        c.setFont(font_bold, 7.5)
+        c.drawCentredString(px(61), py(117.5), "PADA WAKTU MELAKUKAN PEMBAYARAN DIMOHON")
+        c.drawCentredString(px(61), py(122.2), "MENUNJUKKAN SURAT PEMBERITAHUAN INI")
+
+    if cetak_isi:
+        if cetak_kota and cetak_tgl:
+            teks_kota_tgl = f"{kota}, {tgl}"
+            x_kt_off = (float(cfg.get("geser_kota_x", 0.0)) + float(cfg.get("geser_tgl", 0.0))) * 1.693 if mode_pdf == "isi_saja" else 0.0
+        elif cetak_kota:
+            teks_kota_tgl = f"{kota}"
+            x_kt_off = float(cfg.get("geser_kota_x", 0.0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
+        elif cetak_tgl:
+            teks_kota_tgl = f"{tgl}"
+            x_kt_off = float(cfg.get("geser_tgl", 0.0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
+        else:
+            teks_kota_tgl = ""
+            x_kt_off = 0.0
+
+        dy_kt_off = float(cfg.get("geser_kota_tgl_y", 0)) * 3.175 if mode_pdf == "isi_saja" else 0.0
+        x_jb_off  = float(cfg.get("geser_jab_x", 0.0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
+        dy_jb_off = float(cfg.get("geser_jab_y", 0)) * 3.175 if mode_pdf == "isi_saja" else 0.0
+        x_mg_off  = float(cfg.get("geser_mgr_x", 0.0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
+        dy_mg_off = float(cfg.get("geser_mgr_y", 0)) * 3.175 if mode_pdf == "isi_saja" else 0.0
+
+        c.setFont(font_reg, 8.0)
+        if teks_kota_tgl:
+            c.drawCentredString(px(160 + x_kt_off), py(105.0 + dy_kt_off), teks_kota_tgl)
+        if cetak_jab and str(jab).strip():
+            c.drawCentredString(px(160 + x_jb_off), py(109.0 + dy_jb_off), str(jab))
+        if cetak_mgr and str(manager).strip():
+            c.setFont(font_bold, 8.5)
+            c.drawCentredString(px(160 + x_mg_off), py(125.0 + dy_mg_off), str(manager))
+
+    # --- 7. FOOTER PETUGAS PEMUTUS ---
+    if cetak_template:
+        c.setFont(font_reg, 7.5)
+        c.drawString(px(68), py(132.5), "TGL             STAND PUTUS             PELANGGAN")
+        c.drawString(px(10), py(137.5), "A5 TUL VI-01/PETUGAS PEMUTUS .....................    .................    ....................")
+        c.setFont(font_bold, 7.5)
+        c.drawString(px(10), py(142.0), "ABAIKAN PEMBERITAHUAN INI JIKA SUDAH MEMBAYAR TAGIHAN")
+
+
+def buat_pdf_tul_a4_2up(
+    df_target, col_map, up3, ulp, kota, tgl, jab, manager,
+    mode_pdf="lengkap",
+    cetak_kota=True, cetak_tgl=True, cetak_jab=True, cetak_mgr=True,
+    cfg=None
+):
+    cfg = cfg or {}
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=A4)
+    garis_potong = bool(cfg.get("pdf_garis_potong", True)) and (mode_pdf != "isi_saja")
+
+    rows_list = [r for _, r in df_target.iterrows()]
+    total = len(rows_list)
+
+    for i, baris in enumerate(rows_list):
+        is_top = (i % 2 == 0)
+        y_top_mm = 297.0 if is_top else 148.5
+
+        gambar_satu_tul_pdf(
+            c, y_top_mm, baris, col_map, up3, ulp, kota, tgl, jab, manager,
+            mode_pdf=mode_pdf,
+            cetak_kota=cetak_kota, cetak_tgl=cetak_tgl, cetak_jab=cetak_jab, cetak_mgr=cetak_mgr,
+            cfg=cfg
+        )
+
+        if is_top and garis_potong:
+            c.saveState()
+            c.setStrokeColorRGB(0.55, 0.55, 0.55)
+            c.setLineWidth(0.5)
+            c.setDash(4, 3)
+            c.line(5 * mm, 148.5 * mm, 205 * mm, 148.5 * mm)
+            c.restoreState()
+
+        if (not is_top) or (i == total - 1):
+            c.showPage()
+
+    c.save()
+    return buf.getvalue()
+
+
+def buat_pdf_blangko_kosong_a4_2up(jml_bagian, up3, ulp, cfg=None):
+    cfg = cfg or {}
+    buf = io.BytesIO()
+    c = rl_canvas.Canvas(buf, pagesize=A4)
+    garis_potong = bool(cfg.get("pdf_garis_potong", True))
+
+    for i in range(int(jml_bagian)):
+        is_top = (i % 2 == 0)
+        y_top_mm = 297.0 if is_top else 148.5
+
+        gambar_satu_tul_pdf(
+            c, y_top_mm, None, None, up3, ulp, "", "", "", "",
+            mode_pdf="kosong",
+            cetak_kota=False, cetak_tgl=False, cetak_jab=False, cetak_mgr=False,
+            cfg=cfg
+        )
+
+        if is_top and garis_potong:
+            c.saveState()
+            c.setStrokeColorRGB(0.55, 0.55, 0.55)
+            c.setLineWidth(0.5)
+            c.setDash(4, 3)
+            c.line(5 * mm, 148.5 * mm, 205 * mm, 148.5 * mm)
+            c.restoreState()
+
+        if (not is_top) or (i == int(jml_bagian) - 1):
+            c.showPage()
+
+    c.save()
+    return buf.getvalue()
+
+
 # ==========================================
 # HEADER & PEMILIHAN PROFIL UNIT (ULP)
 # ==========================================
-st.title("🖨️ Aplikasi Cetak TUL VI-01 (Multi-Unit & Auto-Save)")
+st.title("🖨️ Aplikasi Cetak TUL VI-01 (Dot Matrix & LaserJet PDF A4)")
 
 col_top1, col_top2, col_top3 = st.columns([2, 1.5, 1])
 with col_top1:
@@ -572,7 +865,7 @@ with col_kiri:
         "Epson LX-310 / LX-300+II (9-Pin Elite 12 CPI)"
     ]
     idx_prt = opsi_printer.index(cfg["tipe_printer"]) if cfg["tipe_printer"] in opsi_printer else 0
-    tipe_printer = st.selectbox("Pilih Printer yang Digunakan:", opsi_printer, index=idx_prt, key=f"prt_{u_key}")
+    tipe_printer = st.selectbox("Pilih Printer Dot Matrix (Untuk .iconprn):", opsi_printer, index=idx_prt, key=f"prt_{u_key}")
 
     # 1. PENGATURAN UNIT & TANDA TANGAN
     with st.expander("✍️ Pengaturan Unit, Kota, Tgl, Jabatan & Pejabat", expanded=True):
@@ -615,7 +908,20 @@ with col_kiri:
         with c_mg2:
             geser_mgr_y = st.number_input("Geser Turun/Naik Nama (Baris):", min_value=-10, max_value=10, value=int(cfg.get("geser_mgr_y", 0)), step=1, key=f"gmy_{u_key}")
 
-    # 2. KALIBRASI POSISI KERTAS & KOLOM
+    # 2. PENGATURAN PDF LASERJET (A4 2 BAGIAN)
+    with st.expander("📄 Pengaturan PDF LaserJet (Kertas A4 - 2 Bagian)"):
+        opsi_font_pdf = ["Helvetica (Rapi / LaserJet)", "Courier (Monospace / Klasik)"]
+        idx_fpdf = opsi_font_pdf.index(cfg.get("pdf_font")) if cfg.get("pdf_font") in opsi_font_pdf else 0
+        pdf_font = st.selectbox("Jenis Font PDF:", opsi_font_pdf, index=idx_fpdf, key=f"pfnt_{u_key}")
+        pdf_garis_potong = st.checkbox("Tampilkan Garis Potong Tengah (Putus-Putus)", value=bool(cfg.get("pdf_garis_potong", True)), key=f"pgpt_{u_key}")
+        c_pm1, c_pm2 = st.columns(2)
+        with c_pm1:
+            pdf_margin_kiri = st.number_input("Geser Kanan/Kiri PDF (mm):", min_value=-20.0, max_value=20.0, value=float(cfg.get("pdf_margin_kiri", 0.0)), step=0.5, format="%.1f", key=f"pmk_{u_key}")
+        with c_pm2:
+            pdf_margin_atas = st.number_input("Geser Turun/Naik PDF (mm):", min_value=-20.0, max_value=20.0, value=float(cfg.get("pdf_margin_atas", 0.0)), step=0.5, format="%.1f", key=f"pma_{u_key}")
+        st.caption("💡 Untuk cetak di kertas A4 polos via LaserJet, pilih **Tahap 1 & 2 Sekaligus** agar blangko dan isi tercetak lengkap (2 surat per 1 lembar A4).")
+
+    # 3. KALIBRASI POSISI KERTAS & KOLOM (DOT MATRIX / ISI BLANGKO)
     with st.expander("📐 Kalibrasi Posisi Kertas & Kolom Khusus"):
         geser_kanan = st.number_input("Geser Kanan/Kiri Semua Teks (Spasi):", min_value=-15.0, max_value=30.0, value=float(cfg.get("geser_kanan", 0.0)), step=0.5, format="%.2f", key=f"gkanan_{u_key}")
         geser_bawah = st.number_input("Geser Turun/Naik Semua Teks (Baris):", min_value=-5.0, max_value=10.0, value=float(cfg.get("geser_bawah", 0.0)), step=0.5, format="%.2f", key=f"gbawah_{u_key}")
@@ -637,10 +943,12 @@ with col_kiri:
         "cetak_tgl": cetak_tgl, "geser_tgl": geser_tgl, "geser_kota_tgl_y": geser_kota_tgl_y,
         "cetak_jab": cetak_jab, "jabatan": jabatan, "geser_jab_x": geser_jab_x, "geser_jab_y": geser_jab_y,
         "cetak_mgr": cetak_mgr, "nama_manager": nama_manager, "geser_mgr_x": geser_mgr_x, "geser_mgr_y": geser_mgr_y,
+        "pdf_font": pdf_font, "pdf_garis_potong": pdf_garis_potong,
+        "pdf_margin_kiri": pdf_margin_kiri, "pdf_margin_atas": pdf_margin_atas,
     })
     save_all_profiles(st.session_state.db_unit)
 
-    # 3. BACKUP / RESTORE PROFIL JSON
+    # 4. BACKUP / RESTORE PROFIL JSON
     with st.expander("💾 Download / Upload Backup Pengaturan (.json)"):
         st.caption("Cadangkan pengaturan unit Anda ke komputer agar aman kapan saja:")
         st.download_button(
@@ -669,16 +977,33 @@ with col_kanan:
     init_esc = get_printer_init_code(tipe_printer, tinggi_halaman)
     
     if "Tahap 1 Saja" in mode_cetak:
-        st.subheader("📄 Cetak Blangko Kosong (.iconprn)")
-        jml = st.number_input("Jumlah Lembar Blangko:", min_value=1, max_value=1000, value=50)
+        st.subheader("📄 Cetak Blangko Kosong (.iconprn & PDF A4)")
+        jml = st.number_input("Jumlah Bagian/Surat Blangko:", min_value=1, max_value=1000, value=50)
+        jml_a4_kosong = math.ceil(jml / 2)
         raw_blanko = buat_blangko_kosong(init_esc, up3, ulp, jml, tinggi_halaman)
-        st.download_button(
-            label=f"🖨️ Download BLANKO_{jml}_LEMBAR.iconprn", 
-            data=raw_blanko.encode("latin1", errors="replace"), 
-            file_name=f"BLANKO_{jml}_LEMBAR.iconprn", 
-            mime="application/octet-stream",
-            type="primary"
-        )
+
+        cb1, cb2 = st.columns(2)
+        with cb1:
+            st.download_button(
+                label=f"🖨️ Dot Matrix: BLANKO_{jml}_LBR.iconprn", 
+                data=raw_blanko.encode("latin1", errors="replace"), 
+                file_name=f"BLANKO_{jml}_LEMBAR.iconprn", 
+                mime="application/octet-stream",
+                use_container_width=True
+            )
+        with cb2:
+            if REPORTLAB_SUPPORT:
+                pdf_blanko = buat_pdf_blangko_kosong_a4_2up(jml, up3, ulp, cfg)
+                st.download_button(
+                    label=f"📄 LaserJet PDF A4 ({jml_a4_kosong} Lembar A4 / {jml} Bagian)",
+                    data=pdf_blanko,
+                    file_name=f"BLANKO_TUL_A4_{jml}_BAGIAN.pdf",
+                    mime="application/pdf",
+                    type="primary",
+                    use_container_width=True
+                )
+            else:
+                st.error("⚠️ Library `reportlab` belum terpasang. Tambahkan `reportlab` di file `requirements.txt`.")
     else:
         st.subheader("📂 1. Upload File Tagihan (.iconprn / .xlsx / .zip)")
         uploaded_files = st.file_uploader(
@@ -742,7 +1067,6 @@ with col_kanan:
             with tab_map_kddk:
                 st.caption("Ketik/ubah **Kode Petugas** di kolom sebelah kanan. Anda juga bisa menambah baris baru di paling bawah tabel:")
                 map_kddk_saved = cfg.get("map_kddk", {}).copy()
-                # Gabungkan kode KDDK yang sudah tersimpan dengan kode KDDK baru yang terdeteksi dari file upload
                 semua_kode_kddk = sorted(set(list(map_kddk_saved.keys()) + list(kddk_terdeteksi_di_file)))
                 
                 rows_kddk = []
@@ -834,7 +1158,6 @@ with col_kanan:
                             pilihan_kol = st.selectbox(f"[{field_blangko}]:", opsi_kolom, index=idx_default, key=f"map_{field_blangko}")
                             col_map_final[field_blangko] = None if pilihan_kol == "(Hitung Otomatis dari Aturan Unit / Kosongkan)" else pilihan_kol
 
-                # Tambahkan opsi apakah ingin memakai kolom petugas di Excel atau hitung ulang pakai aturan Unit
                 pakai_aturan_unit = st.checkbox(
                     "Gunakan Aturan Pembagian Petugas & IDPEL Khusus Unit Ini (Abaikan kolom petugas bawaan Excel)", 
                     value=(col_map_final.get("petugas") is None)
@@ -901,11 +1224,19 @@ with col_kanan:
                     urut_akhir = st.number_input("Sampai Urutan ke-:", min_value=1, max_value=max(1, total_data), value=max(1, total_data), key=f"akhir_{dynamic_key}")
 
                 df_cetak = df_saring.iloc[urut_awal - 1 : urut_akhir]
+                jml_hal_a4 = math.ceil(len(df_cetak) / 2)
                 label_ptg_info = ", ".join(ptg_terpilih[:5]) + ("..." if len(ptg_terpilih) > 5 else "")
-                st.info(f"Siap mencetak **{len(df_cetak)} lembar** (Petugas: **{label_ptg_info}**, Urutan {urut_awal} s/d {urut_akhir}).")
+                st.info(
+                    f"Siap mencetak **{len(df_cetak)} surat TUL** (Petugas: **{label_ptg_info}**, Urutan {urut_awal} s/d {urut_akhir}) "
+                    f"— setara **{jml_hal_a4} lembar kertas A4** (2 bagian/lembar)."
+                )
                 st.dataframe(df_cetak, use_container_width=True, height=240)
 
                 if len(df_cetak) > 0:
+                    nama_ptg_file = "_".join(ptg_terpilih[:3])
+
+                    # --- BAGIAN A: OUTPUT PRINTER DOT MATRIX (.iconprn) ---
+                    st.markdown("**🖨️ Cetak Printer Dot Matrix (.iconprn)**")
                     hasil_iconprn = ""
                     for page_idx, (_, baris) in enumerate(df_cetak.iterrows()):
                         if "Tahap 2" in mode_cetak:
@@ -924,16 +1255,13 @@ with col_kanan:
                                 cetak_kota, cetak_tgl, cetak_jab, cetak_mgr
                             )
 
-                    nama_ptg_file = "_".join(ptg_terpilih[:3])
-                    
                     b1, b2 = st.columns(2)
                     with b1:
                         st.download_button(
-                            label=f"🖨️ DOWNLOAD FILE CETAK ({len(df_cetak)} Lbr)",
+                            label=f"🖨️ DOWNLOAD ICONPRN ({len(df_cetak)} Lbr)",
                             data=hasil_iconprn.encode("latin1", errors="replace"),
                             file_name=f"CETAK_TUL_{nama_ptg_file}_{urut_awal}_{urut_akhir}.iconprn",
                             mime="application/octet-stream",
-                            type="primary",
                             use_container_width=True,
                             key=f"dl_cetak_{dynamic_key}"
                         )
@@ -962,10 +1290,59 @@ with col_kanan:
                                     zf.writestr(f"TUL_{kode_p}_{len(grp)}lembar.iconprn", teks_p.encode("latin1", errors="replace"))
                             
                             st.download_button(
-                                label="📦 DOWNLOAD PAKET PER PETUGAS (.ZIP)",
+                                label="📦 PAKET ICONPRN PER PETUGAS (.ZIP)",
                                 data=buf.getvalue(),
-                                file_name=f"PAKET_TUL_{u_key}_{urut_awal}_sd_{urut_akhir}.zip",
+                                file_name=f"PAKET_ICONPRN_{u_key}_{urut_awal}_sd_{urut_akhir}.zip",
                                 mime="application/zip",
                                 use_container_width=True,
                                 key=f"dl_zip_{dynamic_key}"
                             )
+
+                    # --- BAGIAN B: OUTPUT PRINTER LASERJET (PDF A4 - 2 BAGIAN/LEMBAR) ---
+                    st.markdown("**📄 Cetak Printer LaserJet (PDF Kertas A4 — 1 Lembar 2 Bagian)**")
+                    if not REPORTLAB_SUPPORT:
+                        st.error("⚠️ Library `reportlab` belum terpasang! Tambahkan baris `reportlab` ke file `requirements.txt` di GitHub Anda lalu reboot aplikasi.")
+                    else:
+                        mode_pdf_aktif = "isi_saja" if "Tahap 2" in mode_cetak else "lengkap"
+                        if mode_pdf_aktif == "isi_saja":
+                            st.caption("ℹ️ Mode aktif saat ini: **Tahap 2: Isi Blangko Saja** (PDF hanya berisi teks isian). Jika mencetak di kertas A4 polos, ubah ke **Tahap 1 & 2 Sekaligus** di panel kiri.")
+
+                        pdf_gabungan = buat_pdf_tul_a4_2up(
+                            df_cetak, col_map_final, up3, ulp, kota_cetak, tgl_cetak, jabatan, nama_manager,
+                            mode_pdf=mode_pdf_aktif,
+                            cetak_kota=cetak_kota, cetak_tgl=cetak_tgl, cetak_jab=cetak_jab, cetak_mgr=cetak_mgr,
+                            cfg=cfg
+                        )
+
+                        p1, p2 = st.columns(2)
+                        with p1:
+                            st.download_button(
+                                label=f"📄 DOWNLOAD PDF A4 ({len(df_cetak)} Surat / {jml_hal_a4} Hal A4)",
+                                data=pdf_gabungan,
+                                file_name=f"CETAK_TUL_A4_{nama_ptg_file}_{urut_awal}_{urut_akhir}.pdf",
+                                mime="application/pdf",
+                                type="primary",
+                                use_container_width=True,
+                                key=f"dl_pdf_{dynamic_key}"
+                            )
+                        with p2:
+                            if kol_petugas and kol_petugas in df_cetak.columns:
+                                buf_pdf_zip = io.BytesIO()
+                                with zipfile.ZipFile(buf_pdf_zip, "w", zipfile.ZIP_DEFLATED) as zf_pdf:
+                                    for kode_p, grp in df_cetak.groupby(kol_petugas):
+                                        pdf_p = buat_pdf_tul_a4_2up(
+                                            grp, col_map_final, up3, ulp, kota_cetak, tgl_cetak, jabatan, nama_manager,
+                                            mode_pdf=mode_pdf_aktif,
+                                            cetak_kota=cetak_kota, cetak_tgl=cetak_tgl, cetak_jab=cetak_jab, cetak_mgr=cetak_mgr,
+                                            cfg=cfg
+                                        )
+                                        zf_pdf.writestr(f"TUL_A4_{kode_p}_{len(grp)}surat.pdf", pdf_p)
+
+                                st.download_button(
+                                    label="📦 PAKET PDF A4 PER PETUGAS (.ZIP)",
+                                    data=buf_pdf_zip.getvalue(),
+                                    file_name=f"PAKET_PDF_A4_{u_key}_{urut_awal}_sd_{urut_akhir}.zip",
+                                    mime="application/zip",
+                                    use_container_width=True,
+                                    key=f"dl_pdf_zip_{dynamic_key}"
+                                )
