@@ -6,6 +6,7 @@ import re
 import json
 import os
 import math
+import openpyxl
 from datetime import datetime, timedelta, timezone
 
 # Library PDF (ReportLab untuk cetak LaserJet A4 2-Up)
@@ -37,7 +38,7 @@ DEFAULT_MAPPING_TULUNG = {
 }
 
 DEFAULT_IDPEL_TULUNG = {
-    "524051069054": "c28", "524051263717": "c36", "524051265123": "c36", 
+    "524051069054": "c28", "524051263717": "c36", "524051265123": "c36",
     "524051104194": "c04", "524051000615": "c08", "524050867033": "c08"
 }
 
@@ -108,6 +109,51 @@ if "unit_aktif" not in st.session_state:
     st.session_state.unit_aktif = list(st.session_state.db_unit.keys())[0]
 
 
+# --- FUNGSI EXPORT CSV & EXCEL RAPI ---
+def siapkan_df_export(df):
+    df_exp = df.copy()
+    if "_petugas_auto" in df_exp.columns:
+        if "petugas" not in df_exp.columns:
+            df_exp = df_exp.rename(columns={"_petugas_auto": "petugas"})
+        else:
+            df_exp = df_exp.rename(columns={"_petugas_auto": "petugas_aturan_unit"})
+    return df_exp
+
+def buat_csv_bytes(df):
+    df_exp = siapkan_df_export(df)
+    return df_exp.to_csv(index=False).encode("utf-8-sig")
+
+def buat_excel_rapi_bytes(df, sheet_name="Data_TUL"):
+    df_exp = siapkan_df_export(df)
+    out = io.BytesIO()
+    kolom_teks = ("idpel", "pelanggan", "meter", "kwh", "kddk", "koked", "tul", "nik", "hp")
+
+    with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        df_exp.to_excel(writer, index=False, sheet_name=sheet_name[:31])
+        ws = writer.sheets[sheet_name[:31]]
+
+        for col_cells in ws.columns:
+            header_low = str(col_cells[0].value or "").strip().lower()
+            is_text_col = any(k in header_low for k in kolom_teks)
+            max_len = len(str(col_cells[0].value or ""))
+            col_letter = openpyxl.utils.get_column_letter(col_cells[0].column)
+
+            for cell in col_cells[1:]:
+                if cell.value is not None and str(cell.value).strip() != "":
+                    if is_text_col:
+                        val_str = str(cell.value).strip()
+                        if val_str.endswith(".0"):
+                            val_str = val_str[:-2]
+                        cell.value = val_str
+                        cell.data_type = "s"
+                        cell.number_format = "@"
+                    max_len = max(max_len, len(str(cell.value)))
+
+            ws.column_dimensions[col_letter].width = min(max(max_len + 3, 12), 45)
+
+    return out.getvalue()
+
+
 # --- LOGIKA PENENTUAN PETUGAS BERJENJANG ---
 def ekstrak_kode_rbm(kddk, pos_awal=4, pos_akhir=6):
     s = str(kddk).strip().upper()
@@ -160,9 +206,9 @@ def baca_data_dari_iconprn_tul(teks_mentah, cfg):
         if "ID. Pelanggan" not in blok: continue
         
         data = {
-            'IDPEL': "", 'Nomor TUL': "", 'Nama': "", 'KDDK': "", 'Gardu/Tiang': "", 
-            'Loket': "", 'Alamat': "", 'Nomor Meter': "", 'Tarif/Daya': "", 'Kelompok': "", 
-            'Bulan Rekening': "", 'Bulan Keterlambatan': "", 'Jumlah Rekening': 0, 
+            'IDPEL': "", 'Nomor TUL': "", 'Nama': "", 'KDDK': "", 'Gardu/Tiang': "",
+            'Loket': "", 'Alamat': "", 'Nomor Meter': "", 'Tarif/Daya': "", 'Kelompok': "",
+            'Bulan Rekening': "", 'Bulan Keterlambatan': "", 'Jumlah Rekening': 0,
             'Jumlah Denda': 0, 'Jumlah Tunggakan': 0, 'petugas': ""
         }
         
@@ -308,17 +354,17 @@ def ambil_nilai(row, col_map, key, default=""):
     return default
 
 def buat_isian_blangko(
-    row, col_map, init_code, kota, tgl, jab, manager, 
+    row, col_map, init_code, kota, tgl, jab, manager,
     cetak_kota=False, cetak_tgl=True, cetak_jab=False, cetak_mgr=True,
     geser_kota_x=0.0, geser_tgl=8.0, geser_kota_tgl_y=0,
     geser_jab_x=0.0, geser_jab_y=0,
     geser_mgr_x=0.0, geser_mgr_y=0,
-    offset_x=0.0, offset_y=0.0, page_lines=44, printer_choice="", page_idx=0, 
+    offset_x=0.0, offset_y=0.0, page_lines=44, printer_choice="", page_idx=0,
     geser_koked=0, geser_rptag=0, geser_bk=0, geser_total=0
 ):
     ESC = "\x1b"
-    BOLD_ON = f"{ESC}E"  
-    BOLD_OFF = f"{ESC}F" 
+    BOLD_ON = f"{ESC}E"
+    BOLD_OFF = f"{ESC}F"
     cpi = get_cpi_value(printer_choice)
 
     no_tul = ambil_nilai(row, col_map, "Nomor TUL")
@@ -354,11 +400,11 @@ def buat_isian_blangko(
 
     set_line(1,  f"{'':<73}{no_tul}")
     set_line(7,  f"{'':<21}{nama}")
-    set_line(8,  f"{'':<21}{idpel:<{w_koked}}{kddk}")         
+    set_line(8,  f"{'':<21}{idpel:<{w_koked}}{kddk}")
     set_line(9,  f"{'':<21}{alamat}")
     set_line(10, f"{'':<21}{no_meter}")
-    set_line(11, f"{'':<21}{gardu:<53}{loket}")        
-    set_line(12, f"{'':<21}{tarif:<53}{kelompok}")     
+    set_line(11, f"{'':<21}{gardu:<53}{loket}")
+    set_line(12, f"{'':<21}{tarif:<53}{kelompok}")
     
     set_line(14, f"{'':<12}{bln_rek:<{w_rptag}}{rp_rek}")
     set_line(15, f"{'':<39}{bln_lambat:<{w_bk}}{rp_denda}")
@@ -395,7 +441,7 @@ def buat_isian_blangko(
     output_lines = raw_lines[:last_idx + 1]
 
     if frac_y > 1e-6:
-        if "LQ-2190" in printer_choice: line_units = 23 
+        if "LQ-2190" in printer_choice: line_units = 23
         else: line_units = 27
             
         n_down = int(round(frac_y * line_units))
@@ -561,7 +607,6 @@ def gambar_satu_tul_pdf(
     def py(dy_mm):
         return (y_top_mm - (dy_mm + my)) * mm
 
-    # Ambil nilai data bila bukan blangko kosong
     if cetak_isi and row is not None:
         no_tul = ambil_nilai(row, col_map, "Nomor TUL")
         nama = ambil_nilai(row, col_map, "Nama")[:45]
@@ -583,7 +628,6 @@ def gambar_satu_tul_pdf(
         no_tul = nama = idpel = kddk = alamat = no_meter = gardu = loket = tarif = kelompok = bln_rek = bln_lambat = ""
         rp_rek = rp_denda = rp_total = ""
 
-    # Offset kolom khusus (hanya diterapkan untuk mode Isi Blangko Saja)
     off_koked = float(cfg.get("geser_koked", 0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
     off_rptag = float(cfg.get("geser_rptag", 0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
     off_bk    = float(cfg.get("geser_bk", 0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
@@ -860,8 +904,8 @@ with col_kiri:
     mode_cetak = st.radio("Pilih Tahap Pencetakan:", opsi_mode, index=idx_mode, key=f"mode_{u_key}")
 
     opsi_printer = [
-        "Epson LQ-2190 (Standar Blangko 15 CPI - ESC g)", 
-        "Epson LX-310 / LX-300+II (9-Pin Condensed 17 CPI)", 
+        "Epson LQ-2190 (Standar Blangko 15 CPI - ESC g)",
+        "Epson LX-310 / LX-300+II (9-Pin Condensed 17 CPI)",
         "Epson LX-310 / LX-300+II (9-Pin Elite 12 CPI)"
     ]
     idx_prt = opsi_printer.index(cfg["tipe_printer"]) if cfg["tipe_printer"] in opsi_printer else 0
@@ -985,9 +1029,9 @@ with col_kanan:
         cb1, cb2 = st.columns(2)
         with cb1:
             st.download_button(
-                label=f"🖨️ Dot Matrix: BLANKO_{jml}_LBR.iconprn", 
-                data=raw_blanko.encode("latin1", errors="replace"), 
-                file_name=f"BLANKO_{jml}_LEMBAR.iconprn", 
+                label=f"🖨️ Dot Matrix: BLANKO_{jml}_LBR.iconprn",
+                data=raw_blanko.encode("latin1", errors="replace"),
+                file_name=f"BLANKO_{jml}_LEMBAR.iconprn",
                 mime="application/octet-stream",
                 use_container_width=True
             )
@@ -1007,15 +1051,15 @@ with col_kanan:
     else:
         st.subheader("📂 1. Upload File Tagihan (.iconprn / .xlsx / .zip)")
         uploaded_files = st.file_uploader(
-            "Upload File Data (Bisa langsung banyak file .iconprn, .zip, atau .xlsx)", 
-            type=["xlsx", "xls", "iconprn", "prn", "zip"], 
+            "Upload File Data (Bisa langsung banyak file .iconprn, .zip, atau .xlsx)",
+            type=["xlsx", "xls", "iconprn", "prn", "zip"],
             accept_multiple_files=True
         )
 
         # Ekstrak daftar kode KDDK unik dari file yang di-upload untuk memudahkan pengisian tabel petugas
         kddk_terdeteksi_di_file = set()
         df_t12 = None
-        col_map_final = None 
+        col_map_final = None
         semua_data_iconprn = []
         excel_uploaded = False
 
@@ -1023,7 +1067,7 @@ with col_kanan:
             with st.spinner("Memproses file masukan..."):
                 for uploaded_file in uploaded_files:
                     nama_file = uploaded_file.name.lower()
-                    if nama_file.endswith(('.xlsx', '.xls')): 
+                    if nama_file.endswith(('.xlsx', '.xls')):
                         excel_uploaded = True
                     elif nama_file.endswith('.zip'):
                         with zipfile.ZipFile(uploaded_file, 'r') as z:
@@ -1060,7 +1104,7 @@ with col_kanan:
                 pos_akhir = st.number_input("Sampai Huruf ke-:", min_value=1, max_value=12, value=int(cfg.get("posisi_kddk_akhir", 6)), step=1, key=f"pakhir_{u_key}")
 
             tab_map_kddk, tab_map_idpel = st.tabs([
-                f"📋 Tabel Kode KDDK ke Petugas ({len(kddk_terdeteksi_di_file)} Terdeteksi di File)", 
+                f"📋 Tabel Kode KDDK ke Petugas ({len(kddk_terdeteksi_di_file)} Terdeteksi di File)",
                 "⭐ Tabel IDPEL Khusus (Termasuk Daya > 33.000 VA yg Ikut Petugas)"
             ])
 
@@ -1159,7 +1203,7 @@ with col_kanan:
                             col_map_final[field_blangko] = None if pilihan_kol == "(Hitung Otomatis dari Aturan Unit / Kosongkan)" else pilihan_kol
 
                 pakai_aturan_unit = st.checkbox(
-                    "Gunakan Aturan Pembagian Petugas & IDPEL Khusus Unit Ini (Abaikan kolom petugas bawaan Excel)", 
+                    "Gunakan Aturan Pembagian Petugas & IDPEL Khusus Unit Ini (Abaikan kolom petugas bawaan Excel)",
                     value=(col_map_final.get("petugas") is None)
                 )
 
@@ -1180,19 +1224,26 @@ with col_kanan:
                     df_t12 = pd.DataFrame(semua_data_iconprn)
                     
             if df_t12 is not None and len(df_t12) > 0:
-                c_info1, c_info2 = st.columns([2, 1])
+                c_info1, c_info2, c_info3 = st.columns([2, 1, 1])
                 with c_info1:
                     st.success(f"✅ Berhasil memuat **{len(df_t12)} lembar** tagihan pelanggan!")
                 with c_info2:
-                    out_xl = io.BytesIO()
-                    with pd.ExcelWriter(out_xl, engine='openpyxl') as writer:
-                        df_t12.to_excel(writer, index=False)
                     st.download_button(
-                        "📥 Download Rekap Excel (.xlsx)",
-                        data=out_xl.getvalue(),
-                        file_name=f"Rekap_TUL_{u_key}.xlsx",
+                        "📥 Semua Data (.csv)",
+                        data=buat_csv_bytes(df_t12),
+                        file_name=f"Rekap_Semua_TUL_{u_key}.csv",
+                        mime="text/csv",
+                        use_container_width=True,
+                        key=f"dl_all_csv_{u_key}_{len(df_t12)}"
+                    )
+                with c_info3:
+                    st.download_button(
+                        "📊 Semua Data (.xlsx)",
+                        data=buat_excel_rapi_bytes(df_t12, sheet_name="Rekap_Semua"),
+                        file_name=f"Rekap_Semua_TUL_{u_key}.xlsx",
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                        use_container_width=True
+                        use_container_width=True,
+                        key=f"dl_all_xlsx_{u_key}_{len(df_t12)}"
                     )
                 
                 kol_petugas = col_map_final.get("petugas") if col_map_final else "petugas"
@@ -1234,6 +1285,30 @@ with col_kanan:
 
                 if len(df_cetak) > 0:
                     nama_ptg_file = "_".join(ptg_terpilih[:3])
+                    dl_key = f"{dynamic_key}_{urut_awal}_{urut_akhir}"
+
+                    # --- TOMBOL DOWNLOAD DATA TABEL PREVIEW (CSV & XLSX) ---
+                    d_tbl1, d_tbl2 = st.columns(2)
+                    with d_tbl1:
+                        st.download_button(
+                            label=f"📥 Download Data Tabel Ini (.csv) — {len(df_cetak)} Baris",
+                            data=buat_csv_bytes(df_cetak),
+                            file_name=f"DATA_TUL_{nama_ptg_file}_{urut_awal}_{urut_akhir}.csv",
+                            mime="text/csv",
+                            use_container_width=True,
+                            key=f"dl_tbl_csv_{dl_key}"
+                        )
+                    with d_tbl2:
+                        st.download_button(
+                            label=f"📊 Download Data Tabel Ini (.xlsx) — {len(df_cetak)} Baris",
+                            data=buat_excel_rapi_bytes(df_cetak, sheet_name="Data_Terpilih"),
+                            file_name=f"DATA_TUL_{nama_ptg_file}_{urut_awal}_{urut_akhir}.xlsx",
+                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            use_container_width=True,
+                            key=f"dl_tbl_xlsx_{dl_key}"
+                        )
+
+                    st.markdown("---")
 
                     # --- BAGIAN A: OUTPUT PRINTER DOT MATRIX (.iconprn) ---
                     st.markdown("**🖨️ Cetak Printer Dot Matrix (.iconprn)**")
@@ -1241,12 +1316,12 @@ with col_kanan:
                     for page_idx, (_, baris) in enumerate(df_cetak.iterrows()):
                         if "Tahap 2" in mode_cetak:
                             hasil_iconprn += buat_isian_blangko(
-                                baris, col_map_final, init_esc, kota_cetak, tgl_cetak, jabatan, nama_manager, 
+                                baris, col_map_final, init_esc, kota_cetak, tgl_cetak, jabatan, nama_manager,
                                 cetak_kota, cetak_tgl, cetak_jab, cetak_mgr,
                                 geser_kota_x, geser_tgl, geser_kota_tgl_y,
                                 geser_jab_x, geser_jab_y,
                                 geser_mgr_x, geser_mgr_y,
-                                geser_kanan, geser_bawah, tinggi_halaman, tipe_printer, page_idx, 
+                                geser_kanan, geser_bawah, tinggi_halaman, tipe_printer, page_idx,
                                 geser_koked, geser_rptag, geser_bk, geser_total
                             )
                         else:
@@ -1263,7 +1338,7 @@ with col_kanan:
                             file_name=f"CETAK_TUL_{nama_ptg_file}_{urut_awal}_{urut_akhir}.iconprn",
                             mime="application/octet-stream",
                             use_container_width=True,
-                            key=f"dl_cetak_{dynamic_key}"
+                            key=f"dl_cetak_{dl_key}"
                         )
                     with b2:
                         if kol_petugas and kol_petugas in df_cetak.columns:
@@ -1274,12 +1349,12 @@ with col_kanan:
                                     for p_idx, (_, r) in enumerate(grp.iterrows()):
                                         if "Tahap 2" in mode_cetak:
                                             teks_p += buat_isian_blangko(
-                                                r, col_map_final, init_esc, kota_cetak, tgl_cetak, jabatan, nama_manager, 
+                                                r, col_map_final, init_esc, kota_cetak, tgl_cetak, jabatan, nama_manager,
                                                 cetak_kota, cetak_tgl, cetak_jab, cetak_mgr,
                                                 geser_kota_x, geser_tgl, geser_kota_tgl_y,
                                                 geser_jab_x, geser_jab_y,
                                                 geser_mgr_x, geser_mgr_y,
-                                                geser_kanan, geser_bawah, tinggi_halaman, tipe_printer, p_idx, 
+                                                geser_kanan, geser_bawah, tinggi_halaman, tipe_printer, p_idx,
                                                 geser_koked, geser_rptag, geser_bk, geser_total
                                             )
                                         else:
@@ -1295,7 +1370,7 @@ with col_kanan:
                                 file_name=f"PAKET_ICONPRN_{u_key}_{urut_awal}_sd_{urut_akhir}.zip",
                                 mime="application/zip",
                                 use_container_width=True,
-                                key=f"dl_zip_{dynamic_key}"
+                                key=f"dl_zip_{dl_key}"
                             )
 
                     # --- BAGIAN B: OUTPUT PRINTER LASERJET (PDF A4 - 2 BAGIAN/LEMBAR) ---
@@ -1323,7 +1398,7 @@ with col_kanan:
                                 mime="application/pdf",
                                 type="primary",
                                 use_container_width=True,
-                                key=f"dl_pdf_{dynamic_key}"
+                                key=f"dl_pdf_{dl_key}"
                             )
                         with p2:
                             if kol_petugas and kol_petugas in df_cetak.columns:
@@ -1344,5 +1419,5 @@ with col_kanan:
                                     file_name=f"PAKET_PDF_A4_{u_key}_{urut_awal}_sd_{urut_akhir}.zip",
                                     mime="application/zip",
                                     use_container_width=True,
-                                    key=f"dl_pdf_zip_{dynamic_key}"
+                                    key=f"dl_pdf_zip_{dl_key}"
                                 )
