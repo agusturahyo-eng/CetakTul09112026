@@ -904,8 +904,19 @@ def gambar_satu_tul_pdf(
     # --- 7. FOOTER PETUGAS PEMUTUS ---
     if cetak_template:
         c.setFont(font_reg, 7.5)
-        c.drawString(px(68), py(132.5), "TGL             STAND PUTUS             PELANGGAN")
-        c.drawString(px(10), py(137.5), "A5 TUL VI-01/PETUGAS PEMUTUS .....................    .................    ....................")
+        dots_tgl = "." * (14 if pakai_courier else 30)
+        dots_stand = "." * (16 if pakai_courier else 35)
+        dots_plg = "." * (16 if pakai_courier else 35)
+
+        c.drawCentredString(px(71), py(132.5), "TGL")
+        c.drawCentredString(px(103), py(132.5), "STAND PUTUS")
+        c.drawCentredString(px(137), py(132.5), "PELANGGAN")
+
+        c.drawString(px(10), py(137.5), "A5 TUL VI-01/PETUGAS PEMUTUS")
+        c.drawCentredString(px(71), py(137.5), dots_tgl)
+        c.drawCentredString(px(103), py(137.5), dots_stand)
+        c.drawCentredString(px(137), py(137.5), dots_plg)
+
         c.setFont(font_bold, 7.5)
         c.drawString(px(10), py(142.0), "ABAIKAN PEMBERITAHUAN INI JIKA SUDAH MEMBAYAR TAGIHAN")
 
