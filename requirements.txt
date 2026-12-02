@@ -5,3 +5,4 @@ dbfread
 pdfplumber
 supabase
 pymupdf
+reportlab
