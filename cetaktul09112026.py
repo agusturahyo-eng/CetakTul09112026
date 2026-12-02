@@ -59,6 +59,7 @@ def buat_profil_standar(nama_ulp="ULP BARU", is_tulung=False):
         "kota_cetak": nama_ulp.replace("ULP ", ""),
         "geser_kota_x": 0.0,
         "cetak_tgl": True,
+        "pakai_tgl_file": True,
         "geser_tgl": 8.0,
         "geser_kota_tgl_y": 0,
         "cetak_jab": False,
@@ -66,6 +67,7 @@ def buat_profil_standar(nama_ulp="ULP BARU", is_tulung=False):
         "geser_jab_x": 0.0,
         "geser_jab_y": 0,
         "cetak_mgr": True,
+        "pakai_mgr_file": True,
         "nama_manager": "MARTONO AJI PRABOWO" if is_tulung else "NAMA MANAGER ULP",
         "geser_mgr_x": 0.0,
         "geser_mgr_y": 0,
@@ -126,7 +128,7 @@ def buat_csv_bytes(df):
 def buat_excel_rapi_bytes(df, sheet_name="Data_TUL"):
     df_exp = siapkan_df_export(df)
     out = io.BytesIO()
-    kolom_teks = ("idpel", "pelanggan", "meter", "kwh", "kddk", "koked", "tul", "nik", "hp")
+    kolom_teks = ("idpel", "pelanggan", "meter", "kwh", "kddk", "koked", "tul", "nik", "hp", "tanggal", "tgl")
 
     with pd.ExcelWriter(out, engine="openpyxl") as writer:
         df_exp.to_excel(writer, index=False, sheet_name=sheet_name[:31])
@@ -198,7 +200,118 @@ def tentukan_petugas_universal(idpel, tarif_daya, kddk, cfg):
     return "TANPA_KDDK"
 
 
-# --- FUNGSI BACA FILE ICONPRN ---
+# --- FUNGSI BACA FILE ICONPRN (TERMASUK TGL CETAK & NAMA MANAGER) ---
+def bersihkan_escp(teks):
+    t = re.sub(r'\x1b\$..', '', teks)
+    t = re.sub(r'\x1b[CJ\-!].', '', t)
+    t = re.sub(r'\x1b.', '', t)
+    t = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', '', t)
+    return t
+
+def ekstrak_tgl_dan_manager_iconprn(blok):
+    teks_bersih = bersihkan_escp(blok)
+    idx_footer = -1
+    for marker in ("KEPADA PETUGAS", "TIDAK TITIP PEMBAYARAN", "Jumlah Tunggakan"):
+        pos = teks_bersih.upper().find(marker.upper())
+        if pos != -1:
+            idx_footer = pos
+            break
+    footer = teks_bersih[idx_footer:] if idx_footer != -1 else teks_bersih
+    lines = footer.splitlines()
+
+    tgl_cetak = ""
+    nama_manager = ""
+
+    bulan_pat = (
+        r'(?:JAN(?:UARI)?|FEB(?:RUARI)?|MAR(?:ET)?|APR(?:IL)?|MEI|MAY|'
+        r'JUN(?:I)?|JUL(?:I)?|AGU(?:STUS)?|AGT|AUG(?:UST)?|SEP(?:TEMBER)?|'
+        r'OKT(?:OBER)?|OCT(?:OBER)?|NOV(?:EMBER)?|NOP(?:EMBER)?|DES(?:EMBER)?|DEC(?:EMBER)?)'
+    )
+    regex_kota_tgl_num = re.compile(r'([A-Za-z][A-Za-z\s\.\-]{1,30}?)\s*,\s*(\d{1,2}[-/\.]\d{1,2}[-/\.]\d{2,4})')
+    regex_kota_tgl_bln = re.compile(rf'([A-Za-z][A-Za-z\s\.\-]{{1,30}}?)\s*,\s*(\d{{1,2}}[\s\-]+{bulan_pat}[\s\-]+\d{{2,4}})', re.IGNORECASE)
+    regex_tgl_num = re.compile(r'\b(\d{1,2}[-/\.]\d{1,2}[-/\.]\d{2,4})\b')
+    regex_tgl_bln = re.compile(rf'\b(\d{{1,2}}[\s\-]+{bulan_pat}[\s\-]+\d{{2,4}})\b', re.IGNORECASE)
+
+    # 1. Ekstrak Tanggal Cetak
+    for line in lines:
+        u = line.upper()
+        if "STAND PUTUS" in u or "A5 TUL" in u or "ABAIKAN" in u:
+            break
+        m = regex_kota_tgl_num.search(line) or regex_kota_tgl_bln.search(line)
+        if m:
+            tgl_cetak = m.group(2).strip()
+            break
+
+    if not tgl_cetak:
+        for line in lines:
+            u = line.upper()
+            if "STAND PUTUS" in u or "A5 TUL" in u or "ABAIKAN" in u:
+                break
+            m = regex_tgl_num.search(line) or regex_tgl_bln.search(line)
+            if m:
+                tgl_cetak = m.group(1).strip()
+                break
+
+    # 2. Ekstrak Nama Manager
+    frasa_larangan = (
+        "PADA WAKTU", "MENUNJUKKAN", "STAND PUTUS", "PETUGAS PEMUTUS", "KEPADA PETUGAS",
+        "ABAIKAN", "A5 TUL", "PEMBAYARAN DIMOHON", "SURAT PEMBERITAHUAN",
+        "UNTUK MENGHINDARI", "TIDAK TITIP", "PELANGGAN"
+    )
+
+    def valid_nama_mgr(kandidat):
+        s = kandidat.strip(" _-:=|()[]{}\t")
+        if len(s) < 3:
+            return ""
+        if not re.search(r'[A-Za-z]{2,}', s):
+            return ""
+        if regex_tgl_num.search(s) or regex_tgl_bln.search(s):
+            return ""
+        u = s.upper()
+        if any(k in u for k in frasa_larangan):
+            return ""
+        if re.search(r'\b(MANAGER|MANAJER)\b', u):
+            return ""
+        return s
+
+    for line in lines:
+        m_box = re.search(r'[|+][^|+\n]{10,}[|+]\s+(\S.*)$', line)
+        if m_box:
+            cand = valid_nama_mgr(m_box.group(1))
+            if cand:
+                nama_manager = cand
+
+    if not nama_manager:
+        idx_jab = -1
+        idx_batas_bawah = len(lines)
+        for i, line in enumerate(lines):
+            u = line.upper()
+            if re.search(r'\b(MANAGER|MANAJER|ASMAN|KEPALA|PLH|PLT)\b', u):
+                idx_jab = i
+            if "STAND PUTUS" in u or "A5 TUL" in u or "ABAIKAN" in u:
+                idx_batas_bawah = i
+                break
+
+        if idx_jab != -1 and idx_jab < idx_batas_bawah:
+            for line in lines[idx_jab + 1 : idx_batas_bawah]:
+                if '|' in line or '+' in line:
+                    continue
+                cand = valid_nama_mgr(line)
+                if cand:
+                    nama_manager = cand
+                    break
+
+    if not nama_manager:
+        for line in lines:
+            m_st = re.search(r'PELANGGAN\s{3,}(\S.*)$', line, re.IGNORECASE)
+            if m_st:
+                cand = valid_nama_mgr(m_st.group(1))
+                if cand:
+                    nama_manager = cand
+                    break
+
+    return tgl_cetak, nama_manager
+
 def baca_data_dari_iconprn_tul(teks_mentah, cfg):
     hasil = []
     blok_halaman = re.split(r'PEMBERITAHUAN PELAKSANAAN PEMUTUSAN', teks_mentah)
@@ -209,7 +322,8 @@ def baca_data_dari_iconprn_tul(teks_mentah, cfg):
             'IDPEL': "", 'Nomor TUL': "", 'Nama': "", 'KDDK': "", 'Gardu/Tiang': "",
             'Loket': "", 'Alamat': "", 'Nomor Meter': "", 'Tarif/Daya': "", 'Kelompok': "",
             'Bulan Rekening': "", 'Bulan Keterlambatan': "", 'Jumlah Rekening': 0,
-            'Jumlah Denda': 0, 'Jumlah Tunggakan': 0, 'petugas': ""
+            'Jumlah Denda': 0, 'Jumlah Tunggakan': 0,
+            'Tanggal Cetak': "", 'Nama Manager': "", 'petugas': ""
         }
         
         idpel = re.search(r'ID\. Pelanggan\s*:\s*[^0-9]*(\d{11,13})', blok)
@@ -265,6 +379,10 @@ def baca_data_dari_iconprn_tul(teks_mentah, cfg):
             val_tung = tunggakan.group(1).replace(',', '').replace('.', '').strip()
             data['Jumlah Tunggakan'] = int(val_tung) if val_tung.isdigit() else 0
 
+        tgl_file, mgr_file = ekstrak_tgl_dan_manager_iconprn(blok)
+        data['Tanggal Cetak'] = tgl_file
+        data['Nama Manager'] = mgr_file
+
         data['petugas'] = tentukan_petugas_universal(data['IDPEL'], data['Tarif/Daya'], data['KDDK'], cfg)
         hasil.append(data)
     return hasil
@@ -285,6 +403,8 @@ STANDAR_KOLOM_TUL = {
     "Jumlah Rekening": ["jumlah rekening", "jumlah_rekening", "jumlah_rekening_", "rp rekening", "tagihan", "rptag"],
     "Jumlah Denda": ["jumlah denda", "jumlah_denda", "jumlah_denda_", "denda", "bk", "biaya keterlambatan"],
     "Jumlah Tunggakan": ["jumlah tunggakan", "jumlah_tunggakan", "jumlah_tunggakan_", "total", "total tunggakan"],
+    "Tanggal Cetak": ["tanggal cetak", "tgl cetak", "tgl_cetak", "tanggal_cetak"],
+    "Nama Manager": ["nama manager", "nama_manager", "nama pejabat", "pejabat", "manager", "manajer"],
     "petugas": ["petugas", "kode petugas", "nama petugas", "cater", "rbm"]
 }
 
@@ -347,7 +467,10 @@ def shift_line(text, offset_x, cpi=15.0):
     return shifted
 
 def ambil_nilai(row, col_map, key, default=""):
-    if col_map is None: return str(row.get(key, default)).strip()
+    if col_map is None:
+        val = row.get(key, default)
+        if pd.isna(val): return default
+        return str(val).strip()
     nama_kolom = col_map.get(key)
     if nama_kolom and nama_kolom in row and pd.notna(row[nama_kolom]):
         return str(row[nama_kolom]).strip()
@@ -628,10 +751,11 @@ def gambar_satu_tul_pdf(
         no_tul = nama = idpel = kddk = alamat = no_meter = gardu = loket = tarif = kelompok = bln_rek = bln_lambat = ""
         rp_rek = rp_denda = rp_total = ""
 
-    off_koked = float(cfg.get("geser_koked", 0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
-    off_rptag = float(cfg.get("geser_rptag", 0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
-    off_bk    = float(cfg.get("geser_bk", 0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
-    off_total = float(cfg.get("geser_total", 0)) * 1.693 if mode_pdf == "isi_saja" else 0.0
+    # Offset kolom khusus (aktif di semua mode PDF: lengkap & isi_saja, 1 spasi = 1.693 mm)
+    off_koked = float(cfg.get("geser_koked", 0)) * 1.693
+    off_rptag = float(cfg.get("geser_rptag", 0)) * 1.693
+    off_bk    = float(cfg.get("geser_bk", 0)) * 1.693
+    off_total = float(cfg.get("geser_total", 0)) * 1.693
 
     # --- 1. KOP & NO TUL ---
     if cetak_template:
@@ -640,19 +764,19 @@ def gambar_satu_tul_pdf(
         c.setFont(font_reg, 8.5)
         c.drawString(px(10), py(11.5), str(up3))
         c.drawString(px(10), py(15.0), str(ulp))
-        c.drawString(px(130), py(11.5), "NO. TUL :")
+        c.drawString(px(126), py(11.5), "NO. TUL :")
     if cetak_isi:
         c.setFont(font_bold, 8.5)
-        c.drawString(px(147), py(11.5), no_tul)
+        c.drawString(px(143), py(11.5), no_tul)
 
     # --- 2. JUDUL SURAT ---
     if cetak_template:
         c.setFont(font_bold, 9.0 if pakai_courier else 9.5)
         c.drawCentredString(px(105), py(21.0), "PEMBERITAHUAN PELAKSANAAN PEMUTUSAN SEMENTARA SAMBUNGAN TENAGA LISTRIK")
         c.setLineWidth(0.7)
-        c.line(px(26), py(22.3), px(184), py(22.3))
+        c.line(px(24), py(22.3), px(186), py(22.3))
         c.setLineWidth(0.4)
-        c.line(px(26), py(23.1), px(184), py(23.1))
+        c.line(px(24), py(23.1), px(186), py(23.1))
 
     # --- 3. DATA PELANGGAN ---
     c.setFont(font_reg, 8.0)
@@ -662,54 +786,56 @@ def gambar_satu_tul_pdf(
         c.drawString(px(40), py(31.2), ":")
         c.drawString(px(10), py(34.9), "ID. Pelanggan")
         c.drawString(px(40), py(34.9), ":")
-        c.drawString(px(123), py(34.9), "Kode Kedudukan")
-        c.drawString(px(149), py(34.9), ":")
+        c.drawString(px(120), py(34.9), "Kode Kedudukan")
+        c.drawString(px(146), py(34.9), ":")
         c.drawString(px(10), py(38.6), "Alamat")
         c.drawString(px(40), py(38.6), ":")
         c.drawString(px(10), py(42.3), "Nomor Meter")
         c.drawString(px(40), py(42.3), ":")
         c.drawString(px(10), py(46.0), "Nama Gardu/Tiang")
         c.drawString(px(40), py(46.0), ":")
-        c.drawString(px(123), py(46.0), "Loket")
-        c.drawString(px(149), py(46.0), ":")
+        c.drawString(px(120), py(46.0), "Loket")
+        c.drawString(px(146), py(46.0), ":")
         c.drawString(px(10), py(49.7), "Tarip / Daya")
         c.drawString(px(40), py(49.7), ":")
-        c.drawString(px(123), py(49.7), "Kelompok")
-        c.drawString(px(149), py(49.7), ":")
+        c.drawString(px(120), py(49.7), "Kelompok")
+        c.drawString(px(146), py(49.7), ":")
 
     if cetak_isi:
         c.setFont(font_bold, 8.0)
         c.drawString(px(43), py(31.2), nama)
         c.drawString(px(43), py(34.9), idpel)
         c.setFont(font_reg, 8.0)
-        c.drawString(px(152 + off_koked), py(34.9), kddk)
+        c.drawString(px(149 + off_koked), py(34.9), kddk)
         c.drawString(px(43), py(38.6), alamat)
         c.drawString(px(43), py(42.3), no_meter)
         c.drawString(px(43), py(46.0), gardu)
-        c.drawString(px(152), py(46.0), loket)
+        c.drawString(px(149), py(46.0), loket)
         c.drawString(px(43), py(49.7), tarif)
-        c.drawString(px(152), py(49.7), kelompok)
+        c.drawString(px(149), py(49.7), kelompok)
 
     # --- 4. RINCIAN TAGIHAN ---
     if cetak_template:
         c.setFont(font_reg, 8.0)
         c.drawString(px(10), py(55.0), "Rekening :")
-        c.drawString(px(152), py(55.0), "Rp. :")
+        c.drawString(px(146), py(55.0), "Rp. :")
         c.drawString(px(10), py(58.8), "Jumlah Biaya Keterlambatan s.d bulan :")
-        c.drawString(px(152), py(58.8), "Rp. :")
+        c.drawString(px(146), py(58.8), "Rp. :")
         c.setLineWidth(0.5)
-        c.line(px(162), py(60.4), px(198), py(60.4))
+        line_x2 = max(164.0, 192.0 + off_total)
+        line_x1 = max(154.0, line_x2 - 36.0)
+        c.line(px(line_x1), py(60.4), px(line_x2), py(60.4))
         c.drawString(px(10), py(64.2), "Jumlah Tunggakan (belum termasuk biaya Administrasi)")
-        c.drawString(px(152), py(64.2), "Rp. :")
+        c.drawString(px(146), py(64.2), "Rp. :")
 
     if cetak_isi:
         c.setFont(font_reg, 8.0)
         c.drawString(px(29), py(55.0), bln_rek)
-        c.drawRightString(px(198 + off_rptag), py(55.0), rp_rek)
+        c.drawRightString(px(192 + off_rptag), py(55.0), rp_rek)
         c.drawString(px(76), py(58.8), bln_lambat)
-        c.drawRightString(px(198 + off_bk), py(58.8), rp_denda)
+        c.drawRightString(px(192 + off_bk), py(58.8), rp_denda)
         c.setFont(font_bold, 8.5)
-        c.drawRightString(px(198 + off_total), py(64.2), rp_total)
+        c.drawRightString(px(192 + off_total), py(64.2), rp_total)
 
     # --- 5. PARAGRAF PEMBERITAHUAN ---
     if cetak_template:
@@ -727,11 +853,11 @@ def gambar_satu_tul_pdf(
             "yang belum dilunasi beserta dendanya."
         )
         curr_y = 69.5
-        for line in simpleSplit(p1, font_reg, 7.5, 190 * mm):
+        for line in simpleSplit(p1, font_reg, 7.5, 182 * mm):
             c.drawString(px(10), py(curr_y), line)
             curr_y += 3.1
         curr_y += 1.2
-        for line in simpleSplit(p2, font_reg, 7.5, 190 * mm):
+        for line in simpleSplit(p2, font_reg, 7.5, 182 * mm):
             c.drawString(px(10), py(curr_y), line)
             curr_y += 3.1
 
@@ -741,10 +867,10 @@ def gambar_satu_tul_pdf(
     # --- 6. KOTAK PERHATIAN & TANDA TANGAN ---
     if cetak_template:
         c.setLineWidth(0.6)
-        c.rect(px(10), py(126.5), 102 * mm, 14.5 * mm)
+        c.rect(px(10), py(126.5), 100 * mm, 14.5 * mm)
         c.setFont(font_bold, 7.5)
-        c.drawCentredString(px(61), py(117.5), "PADA WAKTU MELAKUKAN PEMBAYARAN DIMOHON")
-        c.drawCentredString(px(61), py(122.2), "MENUNJUKKAN SURAT PEMBERITAHUAN INI")
+        c.drawCentredString(px(60), py(117.5), "PADA WAKTU MELAKUKAN PEMBAYARAN DIMOHON")
+        c.drawCentredString(px(60), py(122.2), "MENUNJUKKAN SURAT PEMBERITAHUAN INI")
 
     if cetak_isi:
         if cetak_kota and cetak_tgl:
@@ -768,12 +894,12 @@ def gambar_satu_tul_pdf(
 
         c.setFont(font_reg, 8.0)
         if teks_kota_tgl:
-            c.drawCentredString(px(160 + x_kt_off), py(105.0 + dy_kt_off), teks_kota_tgl)
+            c.drawCentredString(px(156 + x_kt_off), py(105.0 + dy_kt_off), teks_kota_tgl)
         if cetak_jab and str(jab).strip():
-            c.drawCentredString(px(160 + x_jb_off), py(109.0 + dy_jb_off), str(jab))
+            c.drawCentredString(px(156 + x_jb_off), py(109.0 + dy_jb_off), str(jab))
         if cetak_mgr and str(manager).strip():
             c.setFont(font_bold, 8.5)
-            c.drawCentredString(px(160 + x_mg_off), py(125.0 + dy_mg_off), str(manager))
+            c.drawCentredString(px(156 + x_mg_off), py(125.0 + dy_mg_off), str(manager))
 
     # --- 7. FOOTER PETUGAS PEMUTUS ---
     if cetak_template:
@@ -794,6 +920,8 @@ def buat_pdf_tul_a4_2up(
     buf = io.BytesIO()
     c = rl_canvas.Canvas(buf, pagesize=A4)
     garis_potong = bool(cfg.get("pdf_garis_potong", True)) and (mode_pdf != "isi_saja")
+    pakai_tgl_file = bool(cfg.get("pakai_tgl_file", True))
+    pakai_mgr_file = bool(cfg.get("pakai_mgr_file", True))
 
     rows_list = [r for _, r in df_target.iterrows()]
     total = len(rows_list)
@@ -802,8 +930,13 @@ def buat_pdf_tul_a4_2up(
         is_top = (i % 2 == 0)
         y_top_mm = 297.0 if is_top else 148.5
 
+        tgl_row = ambil_nilai(baris, col_map, "Tanggal Cetak")
+        mgr_row = ambil_nilai(baris, col_map, "Nama Manager")
+        tgl_pakai = tgl_row if (pakai_tgl_file and tgl_row) else tgl
+        mgr_pakai = mgr_row if (pakai_mgr_file and mgr_row) else manager
+
         gambar_satu_tul_pdf(
-            c, y_top_mm, baris, col_map, up3, ulp, kota, tgl, jab, manager,
+            c, y_top_mm, baris, col_map, up3, ulp, kota, tgl_pakai, jab, mgr_pakai,
             mode_pdf=mode_pdf,
             cetak_kota=cetak_kota, cetak_tgl=cetak_tgl, cetak_jab=cetak_jab, cetak_mgr=cetak_mgr,
             cfg=cfg
@@ -926,9 +1059,10 @@ with col_kiri:
             geser_kota_x = st.number_input("Geser Kiri/Kanan Kota (Spasi):", min_value=-30.0, max_value=30.0, value=float(cfg.get("geser_kota_x", 0.0)), step=0.5, format="%.2f", key=f"gkx_{u_key}")
         with c_kt2:
             cetak_tgl = st.checkbox("Cetak Tanggal", value=bool(cfg.get("cetak_tgl", True)), key=f"ctgl_{u_key}")
+            pakai_tgl_file = st.checkbox("Pakai Tgl Cetak dari file (jika ada)", value=bool(cfg.get("pakai_tgl_file", True)), key=f"ptglf_{u_key}")
             zona_wib = timezone(timedelta(hours=7))
             tgl_hari_ini = datetime.now(zona_wib).strftime("%d-%m-%Y")
-            tgl_cetak = st.text_input("Tanggal Cetak", value=tgl_hari_ini, key=f"tgl_{u_key}")
+            tgl_cetak = st.text_input("Tanggal Cetak (Fallback/Manual)", value=tgl_hari_ini, key=f"tgl_{u_key}")
             geser_tgl = st.number_input("Geser Kiri/Kanan Tgl (Spasi):", min_value=-30.0, max_value=30.0, value=float(cfg.get("geser_tgl", 8.0)), step=0.5, format="%.2f", key=f"gtgl_{u_key}")
         geser_kota_tgl_y = st.number_input("Geser Turun/Naik Baris Kota & Tgl (Baris):", min_value=-10, max_value=10, value=int(cfg.get("geser_kota_tgl_y", 0)), step=1, key=f"gkty_{u_key}")
 
@@ -944,8 +1078,12 @@ with col_kiri:
 
         st.markdown("---")
         st.caption("**3. Pengaturan Nama Pejabat / Manager:**")
-        cetak_mgr = st.checkbox("Cetak Nama Pejabat", value=bool(cfg.get("cetak_mgr", True)), key=f"cmgr_{u_key}")
-        nama_manager = st.text_input("Nama Pejabat / Manager", value=cfg.get("nama_manager", "MARTONO AJI PRABOWO"), key=f"mgr_{u_key}")
+        c_cm1, c_cm2 = st.columns(2)
+        with c_cm1:
+            cetak_mgr = st.checkbox("Cetak Nama Pejabat", value=bool(cfg.get("cetak_mgr", True)), key=f"cmgr_{u_key}")
+        with c_cm2:
+            pakai_mgr_file = st.checkbox("Pakai Nama Manager dari file", value=bool(cfg.get("pakai_mgr_file", True)), key=f"pmgrf_{u_key}")
+        nama_manager = st.text_input("Nama Pejabat / Manager (Fallback/Manual)", value=cfg.get("nama_manager", "MARTONO AJI PRABOWO"), key=f"mgr_{u_key}")
         c_mg1, c_mg2 = st.columns(2)
         with c_mg1:
             geser_mgr_x = st.number_input("Geser Kiri/Kanan Nama (Spasi):", min_value=-30.0, max_value=30.0, value=float(cfg.get("geser_mgr_x", 0.0)), step=0.5, format="%.2f", key=f"gmx_{u_key}")
@@ -965,13 +1103,13 @@ with col_kiri:
             pdf_margin_atas = st.number_input("Geser Turun/Naik PDF (mm):", min_value=-20.0, max_value=20.0, value=float(cfg.get("pdf_margin_atas", 0.0)), step=0.5, format="%.1f", key=f"pma_{u_key}")
         st.caption("💡 Untuk cetak di kertas A4 polos via LaserJet, pilih **Tahap 1 & 2 Sekaligus** agar blangko dan isi tercetak lengkap (2 surat per 1 lembar A4).")
 
-    # 3. KALIBRASI POSISI KERTAS & KOLOM (DOT MATRIX / ISI BLANGKO)
+    # 3. KALIBRASI POSISI KERTAS & KOLOM (DOT MATRIX & PDF)
     with st.expander("📐 Kalibrasi Posisi Kertas & Kolom Khusus"):
         geser_kanan = st.number_input("Geser Kanan/Kiri Semua Teks (Spasi):", min_value=-15.0, max_value=30.0, value=float(cfg.get("geser_kanan", 0.0)), step=0.5, format="%.2f", key=f"gkanan_{u_key}")
         geser_bawah = st.number_input("Geser Turun/Naik Semua Teks (Baris):", min_value=-5.0, max_value=10.0, value=float(cfg.get("geser_bawah", 0.0)), step=0.5, format="%.2f", key=f"gbawah_{u_key}")
         tinggi_halaman = st.number_input("Jumlah Baris per Lembar:", min_value=30, max_value=66, value=int(cfg.get("tinggi_halaman", 44)), key=f"tinggi_{u_key}")
         st.markdown("---")
-        st.caption("**Pengaturan Posisi Kolom Khusus (Spasi Kiri/Kanan):**")
+        st.caption("**Pengaturan Posisi Kolom Khusus (Spasi Kiri/Kanan — Aktif di Dot Matrix & PDF):**")
         geser_koked = st.number_input("Geser Posisi Koked (KDDK):", min_value=-30, max_value=30, value=int(cfg.get("geser_koked", 0)), step=1, key=f"gkoked_{u_key}")
         geser_rptag = st.number_input("Geser Posisi RpTag (Jumlah Rekening):", min_value=-30, max_value=30, value=int(cfg.get("geser_rptag", 0)), step=1, key=f"grptag_{u_key}")
         geser_bk = st.number_input("Geser Posisi Biaya Keterlambatan:", min_value=-30, max_value=30, value=int(cfg.get("geser_bk", 0)), step=1, key=f"gbk_{u_key}")
@@ -984,9 +1122,9 @@ with col_kiri:
         "geser_kanan": geser_kanan, "geser_bawah": geser_bawah, "tinggi_halaman": tinggi_halaman,
         "geser_koked": geser_koked, "geser_rptag": geser_rptag, "geser_bk": geser_bk, "geser_total": geser_total,
         "cetak_kota": cetak_kota, "kota_cetak": kota_cetak, "geser_kota_x": geser_kota_x,
-        "cetak_tgl": cetak_tgl, "geser_tgl": geser_tgl, "geser_kota_tgl_y": geser_kota_tgl_y,
+        "cetak_tgl": cetak_tgl, "pakai_tgl_file": pakai_tgl_file, "geser_tgl": geser_tgl, "geser_kota_tgl_y": geser_kota_tgl_y,
         "cetak_jab": cetak_jab, "jabatan": jabatan, "geser_jab_x": geser_jab_x, "geser_jab_y": geser_jab_y,
-        "cetak_mgr": cetak_mgr, "nama_manager": nama_manager, "geser_mgr_x": geser_mgr_x, "geser_mgr_y": geser_mgr_y,
+        "cetak_mgr": cetak_mgr, "pakai_mgr_file": pakai_mgr_file, "nama_manager": nama_manager, "geser_mgr_x": geser_mgr_x, "geser_mgr_y": geser_mgr_y,
         "pdf_font": pdf_font, "pdf_garis_potong": pdf_garis_potong,
         "pdf_margin_kiri": pdf_margin_kiri, "pdf_margin_atas": pdf_margin_atas,
     })
@@ -1185,7 +1323,7 @@ with col_kanan:
                 df_excel = pd.read_excel(file_excel, sheet_name=pilih_sheet, dtype=str)
                 
                 auto_map = deteksi_kolom_otomatis(df_excel.columns.tolist())
-                kolom_hilang = [k for k, v in auto_map.items() if v is None and k != "petugas"]
+                kolom_hilang = [k for k, v in auto_map.items() if v is None and k not in ("petugas", "Tanggal Cetak", "Nama Manager")]
 
                 with st.expander("🔗 Pengaturan Pencocokan Kolom Excel", expanded=len(kolom_hilang) > 0):
                     if kolom_hilang: 
@@ -1314,9 +1452,14 @@ with col_kanan:
                     st.markdown("**🖨️ Cetak Printer Dot Matrix (.iconprn)**")
                     hasil_iconprn = ""
                     for page_idx, (_, baris) in enumerate(df_cetak.iterrows()):
+                        tgl_row = ambil_nilai(baris, col_map_final, "Tanggal Cetak")
+                        mgr_row = ambil_nilai(baris, col_map_final, "Nama Manager")
+                        tgl_pakai = tgl_row if (pakai_tgl_file and tgl_row) else tgl_cetak
+                        mgr_pakai = mgr_row if (pakai_mgr_file and mgr_row) else nama_manager
+
                         if "Tahap 2" in mode_cetak:
                             hasil_iconprn += buat_isian_blangko(
-                                baris, col_map_final, init_esc, kota_cetak, tgl_cetak, jabatan, nama_manager,
+                                baris, col_map_final, init_esc, kota_cetak, tgl_pakai, jabatan, mgr_pakai,
                                 cetak_kota, cetak_tgl, cetak_jab, cetak_mgr,
                                 geser_kota_x, geser_tgl, geser_kota_tgl_y,
                                 geser_jab_x, geser_jab_y,
@@ -1326,7 +1469,7 @@ with col_kanan:
                             )
                         else:
                             hasil_iconprn += buat_blangko_dan_isi(
-                                baris, col_map_final, init_esc, up3, ulp, kota_cetak, tgl_cetak, jabatan, nama_manager, tinggi_halaman,
+                                baris, col_map_final, init_esc, up3, ulp, kota_cetak, tgl_pakai, jabatan, mgr_pakai, tinggi_halaman,
                                 cetak_kota, cetak_tgl, cetak_jab, cetak_mgr
                             )
 
@@ -1347,9 +1490,14 @@ with col_kanan:
                                 for kode_p, grp in df_cetak.groupby(kol_petugas):
                                     teks_p = ""
                                     for p_idx, (_, r) in enumerate(grp.iterrows()):
+                                        tgl_r = ambil_nilai(r, col_map_final, "Tanggal Cetak")
+                                        mgr_r = ambil_nilai(r, col_map_final, "Nama Manager")
+                                        tgl_p = tgl_r if (pakai_tgl_file and tgl_r) else tgl_cetak
+                                        mgr_p = mgr_r if (pakai_mgr_file and mgr_r) else nama_manager
+
                                         if "Tahap 2" in mode_cetak:
                                             teks_p += buat_isian_blangko(
-                                                r, col_map_final, init_esc, kota_cetak, tgl_cetak, jabatan, nama_manager,
+                                                r, col_map_final, init_esc, kota_cetak, tgl_p, jabatan, mgr_p,
                                                 cetak_kota, cetak_tgl, cetak_jab, cetak_mgr,
                                                 geser_kota_x, geser_tgl, geser_kota_tgl_y,
                                                 geser_jab_x, geser_jab_y,
@@ -1359,7 +1507,7 @@ with col_kanan:
                                             )
                                         else:
                                             teks_p += buat_blangko_dan_isi(
-                                                r, col_map_final, init_esc, up3, ulp, kota_cetak, tgl_cetak, jabatan, nama_manager, tinggi_halaman,
+                                                r, col_map_final, init_esc, up3, ulp, kota_cetak, tgl_p, jabatan, mgr_p, tinggi_halaman,
                                                 cetak_kota, cetak_tgl, cetak_jab, cetak_mgr
                                             )
                                     zf.writestr(f"TUL_{kode_p}_{len(grp)}lembar.iconprn", teks_p.encode("latin1", errors="replace"))
